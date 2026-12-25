@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from time import monotonic_ns, time_ns
+from time import perf_counter_ns, time_ns
 from typing import Any
 
 from hand_tracking_sdk.models import (
@@ -61,6 +61,12 @@ class HandFrame:
     wrist_recv_ts_ns: int
     landmarks_recv_ts_ns: int
     source_frame_seq: int | None = None
+    high_confidence: bool | None = None
+
+    @property
+    def tracked(self) -> bool:
+        """Missing tracking is represented by a separate TrackingLost event."""
+        return True
 
     def get_joint(self, joint: JointName | str) -> tuple[float, float, float]:
         """Return one landmark point by joint name.
@@ -103,6 +109,7 @@ class HandFrame:
             "recv_time_unix_ns": self.recv_time_unix_ns,
             "source_ts_ns": self.source_ts_ns,
             "source_frame_seq": self.source_frame_seq,
+            "high_confidence": self.high_confidence,
             "wrist_recv_ts_ns": self.wrist_recv_ts_ns,
             "landmarks_recv_ts_ns": self.landmarks_recv_ts_ns,
         }
@@ -132,6 +139,7 @@ class HandFrame:
                 if values.get("source_frame_seq") is None
                 else int(values["source_frame_seq"])
             ),
+            high_confidence=values.get("high_confidence"),
             wrist_recv_ts_ns=int(values["wrist_recv_ts_ns"]),
             landmarks_recv_ts_ns=int(values["landmarks_recv_ts_ns"]),
         )
@@ -214,8 +222,8 @@ class _SideAssemblyState:
     landmarks_source_ts_ns: int | None = None
     wrist_source_frame_seq: int | None = None
     landmarks_source_frame_seq: int | None = None
-    last_emitted_wrist_recv_ts_ns: int | None = None
-    last_emitted_landmarks_recv_ts_ns: int | None = None
+    new_wrist: bool = False
+    new_landmarks: bool = False
     next_sequence_id: int = 0
 
 
@@ -240,7 +248,7 @@ class HandFrameAssembler:
 
     Emission policy:
     - A frame is emitted only after both wrist and landmarks are available for a hand side.
-    - A new frame is emitted when at least one component timestamp advances.
+    - Both components must be fresh and their source metadata must match.
     - Stale component updates (older timestamps than currently stored) are ignored.
     """
 
@@ -293,6 +301,33 @@ class HandFrameAssembler:
             return
         self._state[side] = _SideAssemblyState()
 
+    def discard_pending(self, side: HandSide) -> None:
+        """Clear partial samples on tracking loss while preserving local numbering."""
+        self._state[side] = _SideAssemblyState(next_sequence_id=self._state[side].next_sequence_id)
+
+    def push_hand(self, wrist: WristPacket, landmarks: LandmarksPacket) -> HandFrame:
+        """Emit an atomic pair without reusing or caching partial CSV samples."""
+        if wrist.side != landmarks.side or wrist.debug != landmarks.debug:
+            raise ValueError("Expected components of the same hand sample.")
+        side = wrist.side
+        recv, wall = self._resolve_timestamps(recv_ts_ns=None, recv_time_unix_ns=None)
+        sequence = self._state[side].next_sequence_id
+        self._state[side] = _SideAssemblyState(next_sequence_id=sequence + 1)
+        return HandFrame(
+            side=side,
+            frame_id=self._frame_id_by_side[side],
+            wrist=wrist.data,
+            landmarks=landmarks.data,
+            sequence_id=sequence,
+            recv_ts_ns=recv,
+            recv_time_unix_ns=wall,
+            source_ts_ns=wrist.debug.source_ts_ns if wrist.debug else None,
+            source_frame_seq=wrist.debug.source_frame_seq if wrist.debug else None,
+            high_confidence=wrist.debug.high_confidence if wrist.debug else None,
+            wrist_recv_ts_ns=recv,
+            landmarks_recv_ts_ns=recv,
+        )
+
     def push_packet(
         self,
         packet: ParsedPacket,
@@ -307,7 +342,7 @@ class HandFrameAssembler:
             Parsed wrist or landmarks packet.
         :param recv_ts_ns:
             Monotonic receive timestamp in nanoseconds. If omitted, generated
-            with ``time.monotonic_ns()``.
+            with ``time.perf_counter_ns()``.
         :param recv_time_unix_ns:
             Optional Unix wall-clock timestamp in nanoseconds. If omitted and
             ``include_wall_time=True``, generated with ``time.time_ns()``.
@@ -338,6 +373,7 @@ class HandFrameAssembler:
                 and recv_ts_ns_value < side_state.wrist_recv_ts_ns
             ):
                 return None
+            side_state.new_wrist = True
             side_state.wrist = packet.data
             side_state.wrist_recv_ts_ns = recv_ts_ns_value
             side_state.wrist_source_ts_ns = (
@@ -352,6 +388,7 @@ class HandFrameAssembler:
                 and recv_ts_ns_value < side_state.landmarks_recv_ts_ns
             ):
                 return None
+            side_state.new_landmarks = True
             side_state.landmarks = packet.data
             side_state.landmarks_recv_ts_ns = recv_ts_ns_value
             side_state.landmarks_source_ts_ns = (
@@ -459,7 +496,7 @@ class HandFrameAssembler:
         :returns:
             ``(recv_ts_ns, recv_time_unix_ns)`` with defaults generated as configured.
         """
-        recv_ts_ns_value = monotonic_ns() if recv_ts_ns is None else recv_ts_ns
+        recv_ts_ns_value = perf_counter_ns() if recv_ts_ns is None else recv_ts_ns
         if recv_time_unix_ns is not None:
             return recv_ts_ns_value, recv_time_unix_ns
 
@@ -494,18 +531,16 @@ class HandFrameAssembler:
         ):
             return None
 
-        has_new_wrist = side_state.last_emitted_wrist_recv_ts_ns != side_state.wrist_recv_ts_ns
-        has_new_landmarks = (
-            side_state.last_emitted_landmarks_recv_ts_ns != side_state.landmarks_recv_ts_ns
-        )
-        if not has_new_wrist and not has_new_landmarks:
+        if not (side_state.new_wrist and side_state.new_landmarks):
             return None
-
+        if (
+            side_state.wrist_source_frame_seq != side_state.landmarks_source_frame_seq
+            or side_state.wrist_source_ts_ns != side_state.landmarks_source_ts_ns
+        ):
+            return None
+        side_state.new_wrist = side_state.new_landmarks = False
         sequence_id = side_state.next_sequence_id
         side_state.next_sequence_id += 1
-
-        side_state.last_emitted_wrist_recv_ts_ns = side_state.wrist_recv_ts_ns
-        side_state.last_emitted_landmarks_recv_ts_ns = side_state.landmarks_recv_ts_ns
 
         resolved_source_ts_ns = source_ts_ns
         if resolved_source_ts_ns is None:

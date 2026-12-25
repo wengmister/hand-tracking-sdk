@@ -1,4 +1,4 @@
-"""Socket transport primitives for ingesting HTS text lines."""
+"""Socket transport primitives for HTS text lines and binary frames."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from select import select
 from time import sleep
 from typing import cast
 
+from hand_tracking_sdk.binary import HEADER, MAGIC, frame_size
 from hand_tracking_sdk.exceptions import (
+    ParseError,
     TransportClosedError,
     TransportDisconnectedError,
     TransportTimeoutError,
@@ -98,8 +100,34 @@ class TCPClientConfig:
     encoding: str = "utf-8"
 
 
+def _pop_message(buffer: bytearray, encoding: str) -> str | bytes | None:
+    """Extract one record. Binary floats and headers can contain newline bytes."""
+    if buffer.startswith(MAGIC):
+        if len(buffer) < HEADER.size:
+            return None
+        size = frame_size(buffer)
+        if len(buffer) < size:
+            return None
+        packet = bytes(buffer[:size])
+        del buffer[:size]
+        return packet
+
+    end = buffer.find(b"\n")
+    if end < 0:
+        return None
+    raw = buffer[:end]
+    del buffer[:end + 1]
+    return raw.decode(encoding, errors="strict").strip()
+
+
+def _text_only(message: str | bytes) -> str:
+    if isinstance(message, bytes):
+        raise ParseError("Received HTSB on a text-only API. Use iter_messages() or HTSClient.")
+    return message
+
+
 class UDPLineReceiver:
-    """Receive UTF-8 HTS lines over UDP datagrams."""
+    """Receive HTS text lines or binary frames over UDP datagrams."""
 
     def __init__(self, config: UDPReceiverConfig | None = None) -> None:
         """Create a UDP receiver.
@@ -109,7 +137,7 @@ class UDPLineReceiver:
         """
         self._config = config or UDPReceiverConfig()
         self._socket: socket.socket | None = None
-        self._pending_lines: deque[str] = deque()
+        self._pending_lines: deque[str | bytes] = deque()
 
     @property
     def local_address(self) -> tuple[str, int]:
@@ -153,10 +181,14 @@ class UDPLineReceiver:
         self.close()
 
     def recv_line(self) -> str:
-        """Receive the next decoded non-empty line from UDP datagrams.
+        """Read one CSV line using the original text-only interface."""
+        return _text_only(self.recv_message())
+
+    def recv_message(self) -> str | bytes:
+        """Receive a CSV line or one intact binary datagram.
 
         :returns:
-            Decoded line with surrounding whitespace removed.
+            Stripped text or a binary frame.
         :raises TransportClosedError:
             If receiver socket is not open.
         :raises TransportTimeoutError:
@@ -174,6 +206,8 @@ class UDPLineReceiver:
             except TimeoutError as exc:
                 raise TransportTimeoutError("Timed out waiting for UDP packet.") from exc
 
+            if payload.startswith(MAGIC):
+                return payload
             text = payload.decode(self._config.encoding, errors="strict")
             lines = [line.strip() for line in text.splitlines() if line.strip()]
             if not lines:
@@ -183,22 +217,27 @@ class UDPLineReceiver:
             return lines[0]
 
     def iter_lines(self) -> Iterator[str]:
-        """Yield lines until receiver is closed.
+        """Yield decoded lines from a CSV stream."""
+        for message in self.iter_messages():
+            yield _text_only(message)
+
+    def iter_messages(self) -> Iterator[str | bytes]:
+        """Yield messages until receiver is closed.
 
         Timeout events are ignored so callers can stop by calling :meth:`close`.
 
         :returns:
-            Iterator of decoded text lines.
+            Iterator of CSV lines or HTSB frames.
         """
         while self._socket is not None:
             try:
-                yield self.recv_line()
+                yield self.recv_message()
             except TransportTimeoutError:
                 continue
 
 
 class TCPServerLineReceiver:
-    """Receive UTF-8 HTS lines from one or more inbound TCP client connections."""
+    """Receive HTS text lines or binary frames from one or more inbound TCP client connections."""
 
     def __init__(self, config: TCPServerConfig | None = None) -> None:
         """Create a TCP server receiver.
@@ -210,7 +249,7 @@ class TCPServerLineReceiver:
         self._server_socket: socket.socket | None = None
         self._client_sockets: set[socket.socket] = set()
         self._client_buffers: dict[socket.socket, bytearray] = {}
-        self._pending_lines: deque[str] = deque()
+        self._pending_lines: deque[str | bytes] = deque()
 
     @property
     def local_address(self) -> tuple[str, int]:
@@ -286,7 +325,7 @@ class TCPServerLineReceiver:
             self._client_buffers.pop(client_socket, None)
 
     def _drain_ready_client(self, client_socket: socket.socket) -> bool:
-        """Read bytes from one ready client and enqueue complete text lines.
+        """Read bytes from one ready client and enqueue complete records.
 
         :returns:
             ``True`` if the client disconnected or was dropped, ``False`` otherwise.
@@ -312,24 +351,30 @@ class TCPServerLineReceiver:
             self._close_client_socket(client_socket)
             return True
 
-        while True:
-            newline_index = buffer.find(b"\n")
-            if newline_index < 0:
-                break
-            raw = bytes(buffer[:newline_index])
-            del buffer[: newline_index + 1]
-            self._pending_lines.append(raw.decode(self._config.encoding, errors="strict").strip())
+        try:
+            while (message := _pop_message(buffer, self._config.encoding)) is not None:
+                self._pending_lines.append(message)
+        except ParseError:
+            # The next boundary is unknown. Close only the offending stream and
+            # pass its invalid header to the client's strict/tolerant policy.
+            self._pending_lines.append(bytes(buffer[:HEADER.size]))
+            self._close_client_socket(client_socket)
+            return True
 
         return False
 
     def recv_line(self) -> str:
-        """Receive one newline-terminated line from any connected client.
+        """Read one CSV line using the original text-only interface."""
+        return _text_only(self.recv_message())
+
+    def recv_message(self) -> str | bytes:
+        """Receive one CSV line or binary frame from any connected client.
 
         If no client is connected, this method waits for at least one inbound
         connection before reading lines.
 
         :returns:
-            Decoded line with trailing newline removed.
+            Stripped text or a binary frame.
         :raises TransportClosedError:
             If the server receiver is not open.
         :raises TransportTimeoutError:
@@ -376,22 +421,27 @@ class TCPServerLineReceiver:
                 raise TransportDisconnectedError("TCP client disconnected.")
 
     def iter_lines(self) -> Iterator[str]:
-        """Yield lines continuously, recovering from disconnects.
+        """Yield decoded lines from a CSV stream."""
+        for message in self.iter_messages():
+            yield _text_only(message)
+
+    def iter_messages(self) -> Iterator[str | bytes]:
+        """Yield messages continuously, recovering from disconnects.
 
         Timeout and disconnect events are treated as transient.
 
         :returns:
-            Iterator of decoded text lines.
+            Iterator of CSV lines or HTSB frames.
         """
         while self._server_socket is not None:
             try:
-                yield self.recv_line()
+                yield self.recv_message()
             except (TransportTimeoutError, TransportDisconnectedError):
                 continue
 
 
 class TCPClientLineReceiver:
-    """Receive UTF-8 HTS lines from an outbound TCP client connection."""
+    """Receive HTS text lines or binary frames from an outbound TCP client connection."""
 
     def __init__(self, config: TCPClientConfig) -> None:
         """Create a TCP client receiver.
@@ -437,10 +487,14 @@ class TCPClientLineReceiver:
         self.close()
 
     def recv_line(self) -> str:
-        """Receive one newline-terminated line from TCP stream.
+        """Read one CSV line using the original text-only interface."""
+        return _text_only(self.recv_message())
+
+    def recv_message(self) -> str | bytes:
+        """Receive one CSV line or binary frame from TCP stream.
 
         :returns:
-            Decoded line with trailing newline removed.
+            Stripped text or a binary frame.
         :raises TransportClosedError:
             If socket is not open.
         :raises TransportTimeoutError:
@@ -452,11 +506,14 @@ class TCPClientLineReceiver:
             raise TransportClosedError("TCP client receiver is not open.")
 
         while True:
-            newline_index = self._buffer.find(b"\n")
-            if newline_index >= 0:
-                raw = bytes(self._buffer[:newline_index])
-                del self._buffer[: newline_index + 1]
-                return raw.decode(self._config.encoding, errors="strict").strip()
+            try:
+                message = _pop_message(self._buffer, self._config.encoding)
+            except ParseError:
+                invalid = bytes(self._buffer[:HEADER.size])
+                self.close()
+                return invalid
+            if message is not None:
+                return message
 
             if len(self._buffer) >= self._config.max_line_bytes:
                 self._buffer.clear()
@@ -474,17 +531,22 @@ class TCPClientLineReceiver:
             self._buffer.extend(chunk)
 
     def iter_lines(self) -> Iterator[str]:
-        """Yield lines continuously and reconnect on disconnect.
+        """Yield decoded lines from a CSV stream."""
+        for message in self.iter_messages():
+            yield _text_only(message)
+
+    def iter_messages(self) -> Iterator[str | bytes]:
+        """Yield messages continuously and reconnect on disconnect.
 
         :returns:
-            Iterator of decoded text lines.
+            Iterator of CSV lines or HTSB frames.
         """
         while True:
             if self._socket is None:
                 self.open()
 
             try:
-                yield self.recv_line()
+                yield self.recv_message()
             except TransportTimeoutError:
                 continue
             except TransportDisconnectedError:

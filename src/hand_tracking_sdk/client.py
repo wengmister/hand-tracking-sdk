@@ -4,16 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from hand_tracking_sdk._compat import StrEnum
+from hand_tracking_sdk.binary import decode_binary
 from hand_tracking_sdk.exceptions import (
     ClientCallbackError,
     ClientConfigurationError,
     ParseError,
 )
 from hand_tracking_sdk.frame import HandFrame, HandFrameAssembler, HeadFrame
-from hand_tracking_sdk.models import HandSide, ParsedPacket
+from hand_tracking_sdk.models import (
+    BodyFrame,
+    HandSide,
+    LandmarksPacket,
+    ParsedPacket,
+    TrackingLost,
+    WristPacket,
+)
 from hand_tracking_sdk.parser import parse_line
 from hand_tracking_sdk.transport import (
     TCPClientConfig,
@@ -169,7 +177,16 @@ class _LineReceiver(Protocol):
     def iter_lines(self) -> Iterator[str]: ...
 
 
-StreamEvent = ParsedPacket | HandFrame | HeadFrame
+@runtime_checkable
+class _MessageReceiver(Protocol):
+    """Optional extension for receivers that can distinguish HTSB from CSV."""
+
+    def iter_messages(self) -> Iterator[str | bytes]: ...
+
+
+_Record = tuple[ParsedPacket] | tuple[WristPacket, LandmarksPacket] | TrackingLost | BodyFrame
+
+StreamEvent = ParsedPacket | HandFrame | HeadFrame | TrackingLost | BodyFrame
 """Public event type emitted by :class:`HTSClient` streaming methods."""
 
 
@@ -207,19 +224,46 @@ class HTSClient:
         """
         receiver = self._make_receiver()
         with receiver:
-            for line in receiver.iter_lines():
+            # Preserve the original line-only receiver injection contract.
+            messages: Iterator[str | bytes]
+            if isinstance(receiver, _MessageReceiver):
+                messages = receiver.iter_messages()
+            else:
+                messages = receiver.iter_lines()
+            for message in messages:
+                line = message if isinstance(message, str) else None
                 self._stats = self._stats_with(lines_received=self._stats.lines_received + 1)
                 self._emit_log(
                     StreamLogEvent(
                         kind=LogEventKind.RECEIVED_LINE,
-                        message="Received input line.",
+                        message="Received input line." if line is not None else "Received HTSB.",
                         line=line,
                     )
                 )
 
-                packet = self._parse_with_policy(line)
-                if packet is None:
+                packets = self._parse_with_policy(message)
+                if packets is None:
                     continue
+                if isinstance(packets, (TrackingLost, BodyFrame)):
+                    if isinstance(packets, TrackingLost):
+                        self._frame_assembler.discard_pending(packets.side)
+                        if not self._matches_hand_filter(packets.side):
+                            self._stats = self._stats_with(
+                                packets_filtered=self._stats.packets_filtered + 1
+                            )
+                            continue
+                    # These records are already atomic. BOTH must not deliver them twice.
+                    if self._config.output == StreamOutput.PACKETS:
+                        self._stats = self._stats_with(
+                            packets_emitted=self._stats.packets_emitted + 1
+                        )
+                    else:
+                        self._stats = self._stats_with(
+                            frames_emitted=self._stats.frames_emitted + 1
+                        )
+                    yield packets
+                    continue
+                packet = packets[0]
 
                 if not self._matches_hand_filter(packet.side):
                     self._stats = self._stats_with(
@@ -236,18 +280,25 @@ class HTSClient:
                     continue
 
                 if self._config.output in (StreamOutput.PACKETS, StreamOutput.BOTH):
-                    self._stats = self._stats_with(packets_emitted=self._stats.packets_emitted + 1)
-                    self._emit_log(
-                        StreamLogEvent(
-                            kind=LogEventKind.EMITTED_PACKET,
-                            message="Emitted packet event.",
-                            side=packet.side,
+                    for component in packets:
+                        self._stats = self._stats_with(
+                            packets_emitted=self._stats.packets_emitted + 1
                         )
-                    )
-                    yield packet
+                        self._emit_log(
+                            StreamLogEvent(
+                                kind=LogEventKind.EMITTED_PACKET,
+                                message="Emitted packet event.",
+                                side=component.side,
+                            )
+                        )
+                        yield component
 
                 if self._config.output in (StreamOutput.FRAMES, StreamOutput.BOTH):
-                    frame = self._frame_assembler.push_packet(packet)
+                    frame: HandFrame | HeadFrame | None
+                    if len(packets) == 2:
+                        frame = self._frame_assembler.push_hand(*packets)
+                    else:
+                        frame = self._frame_assembler.push_packet(packet)
                     if frame is not None:
                         self._stats = self._stats_with(
                             frames_emitted=self._stats.frames_emitted + 1
@@ -349,10 +400,18 @@ class HTSClient:
             )
         )
 
-    def _parse_with_policy(self, line: str) -> ParsedPacket | None:
-        """Parse one line according to configured strict/tolerant policy."""
+    def _parse_with_policy(self, message: str | bytes) -> _Record | None:
+        """Apply the same strict/tolerant policy to each wire record."""
         try:
-            return parse_line(line)
+            if isinstance(message, bytes):
+                decoded = decode_binary(message)
+                if len(decoded) == 2:
+                    return decoded
+                item = decoded[0]
+                if isinstance(item, (TrackingLost, BodyFrame)):
+                    return item
+                return (item,)
+            return (parse_line(message),)
         except ParseError as exc:
             self._stats = self._stats_with(
                 parse_errors=self._stats.parse_errors + 1,
@@ -361,8 +420,8 @@ class HTSClient:
             self._emit_log(
                 StreamLogEvent(
                     kind=LogEventKind.PARSE_ERROR,
-                    message="Failed to parse input line.",
-                    line=line,
+                    message="Failed to parse input record.",
+                    line=message if isinstance(message, str) else None,
                     exception=exc,
                 )
             )

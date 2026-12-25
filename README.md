@@ -59,11 +59,52 @@ for event in client.iter_events():
 
 ## What HTS Sends
 
-HTS emits UTF-8 CSV lines:
+By default, HTS emits UTF-8 CSV lines:
 - wrist packet: 7 floats (`x, y, z, qx, qy, qz, qw`)
 - landmarks packet: 63 floats (`21 x [x, y, z]`)
 
 The SDK validates packet labels, hand side, and exact value counts.
+
+### HTSB v2 development support
+
+`HTSClient` detects CSV, binary v1 and binary v2 on UDP and TCP. No receiver
+configuration change is required. For binary use the streamer's **Binary Telemetry**
+Inspector option. See the [wire specification](https://github.com/wengmister/hand-tracking-streamer/blob/main/CONNECTIONS.md).
+
+A complete hand emits one `HandFrame` with `tracked=True`, `source_frame_seq`,
+`source_ts_ns` and `high_confidence` (None for older formats). Head poses emit
+`HeadFrame`. Packets mode exposes the wrist and landmarks separately with shared
+metadata. Binary v2 timestamps reflect the sender's monotonic clock when Unity
+reads the pose. They do not measure one-way latency.
+
+**Check the event type before consuming poses.** In v2 the client also delivers
+`TrackingLost` for a missing hand and `BodyFrame` for optional body tracking.
+These events are delivered once even in BOTH mode. Neither is a hand pose.
+Body points follow Meta BodyJointId 0 through 17 with unavailable entries set to
+None. Use a local timeout for silence and discard stale targets after tracking loss.
+
+```python
+from hand_tracking_sdk import BodyFrame, HandFrame, TrackingLost
+
+for event in client.iter_events():
+    if isinstance(event, TrackingLost):
+        print(event.side, "tracking unavailable")
+    elif isinstance(event, HandFrame):
+        print(event.side, event.high_confidence, event.wrist)
+    elif isinstance(event, BodyFrame):
+        print(event.points)
+```
+
+CSV assembly waits for a fresh wrist **and** fresh landmarks. When source IDs or
+timestamps are present they must match. Untagged CSV cannot identify a missing
+component across dropped packets. Use binary for atomic delivery. Receive times
+use `perf_counter_ns()` to avoid coarse clock resolution on older Windows Python.
+
+The low-level `recv_line()` and `iter_lines()` remain text-only. Use
+`recv_message()` or `iter_messages()` for CSV strings and HTSB bytes. The client
+rejects unsupported headers, invalid sizes, non-finite poses and inconsistent flags.
+A bad TCP header closes only the affected connection. Run `pytest tests/test_binary.py`
+for format and local transport checks.
 
 ## Streaming Client
 

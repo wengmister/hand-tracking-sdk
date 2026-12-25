@@ -27,7 +27,7 @@ def test_frame_emits_only_when_both_components_present() -> None:
     assert frame.landmarks_recv_ts_ns == 120
 
 
-def test_sequence_increments_on_new_component_update() -> None:
+def test_sequence_increments_only_after_fresh_pair() -> None:
     assembler = HandFrameAssembler()
 
     assembler.push_line("Left wrist:, 1, 2, 3, 4, 5, 6, 7", recv_ts_ns=10, recv_time_unix_ns=10)
@@ -46,7 +46,14 @@ def test_sequence_increments_on_new_component_update() -> None:
         recv_time_unix_ns=30,
     )
 
-    assert second is not None
+    assert second is None
+    second = assembler.push_line(
+        "Left landmarks:, " + ", ".join(str(i + 1) for i in range(63)),
+        recv_ts_ns=30,
+        recv_time_unix_ns=30,
+    )
+    assert isinstance(second, HandFrame)
+    assert second.landmarks.points[0] == (1, 2, 3)
     assert second.sequence_id == 1
     assert second.recv_ts_ns == 30
 
@@ -73,6 +80,12 @@ def test_stale_updates_are_ignored() -> None:
         "Right wrist:, 9, 9, 9, 9, 9, 9, 9",
         recv_ts_ns=130,
         recv_time_unix_ns=130,
+    )
+    assert fresh is None
+    fresh = assembler.push_line(
+        "Right landmarks:, " + ", ".join(str(i) for i in range(63)),
+        recv_ts_ns=140,
+        recv_time_unix_ns=140,
     )
     assert fresh is not None
     assert isinstance(fresh, HandFrame)
@@ -169,3 +182,12 @@ def test_head_pose_packet_emits_head_frame_when_enabled() -> None:
     assert frame.sequence_id == 0
     assert frame.source_frame_seq == 3
     assert frame.source_ts_ns == 456
+
+
+def test_do_not_pair_mismatched_source_frames() -> None:
+    assembler = HandFrameAssembler()
+    assert assembler.push_line("Left wrist | f = 1 | t = 100:, 0,0,0,0,0,0,1") is None
+    points = ", ".join(str(i) for i in range(63))
+    assert assembler.push_line("Left landmarks | f = 2 | t = 200:, " + points) is None
+    frame = assembler.push_line("Left wrist | f = 2 | t = 200:, 2,0,0,0,0,0,1")
+    assert isinstance(frame, HandFrame) and frame.wrist.x == 2 and frame.source_frame_seq == 2

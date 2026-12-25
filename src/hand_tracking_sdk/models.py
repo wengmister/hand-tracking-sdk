@@ -74,6 +74,7 @@ class PacketDebugInfo:
 
     source_frame_seq: int | None = None
     source_ts_ns: int | None = None
+    high_confidence: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,3 +279,24 @@ class HeadPosePacket:
 
 
 ParsedPacket = WristPacket | LandmarksPacket | HeadPosePacket
+
+@dataclass(frozen=True, slots=True)
+class TrackingLost:
+    """A hand is untracked. Contains no pose and must never drive an actuator."""
+
+    side: HandSide
+    source_frame_seq: int
+    source_ts_ns: int
+    tracked: bool = False
+    high_confidence: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BodyFrame:
+    """World-space Meta BodyJointId 0..17. Unavailable joints are None."""
+
+    points: tuple[tuple[float, float, float] | None, ...]
+    source_frame_seq: int
+    source_ts_ns: int
+    tracked: bool
+    high_confidence: bool
