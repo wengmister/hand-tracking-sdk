@@ -47,6 +47,7 @@ from hand_tracking_sdk.exceptions import (
 )
 from hand_tracking_sdk.frame import HandFrame, HandFrameAssembler, HeadFrame
 from hand_tracking_sdk.models import (
+    BodyFrame,
     FingerName,
     HandLandmarks,
     HandSide,
@@ -57,6 +58,7 @@ from hand_tracking_sdk.models import (
     PacketDebugInfo,
     PacketType,
     ParsedPacket,
+    TrackingLost,
     WristPacket,
     WristPose,
 )
@@ -96,6 +98,8 @@ __all__ = [
     "ClientError",
     "ClientStats",
     "ErrorPolicy",
+    "BodyFrame",
+    "TrackingLost",
     "FingerName",
     "HeadPose",
     "HeadPosePacket",
