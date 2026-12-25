@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
@@ -31,6 +32,8 @@ from hand_tracking_sdk.transport import (
     UDPLineReceiver,
     UDPReceiverConfig,
 )
+
+_CSV_LOSS = re.compile(r"(Left|Right) lost:, ([0-9]{1,10}), ([0-9]{1,20})")
 
 
 class TransportMode(StrEnum):
@@ -411,6 +414,12 @@ class HTSClient:
                 if isinstance(item, (TrackingLost, BodyFrame)):
                     return item
                 return (item,)
+            loss = _CSV_LOSS.fullmatch(message.strip())
+            if loss is not None:
+                sequence, timestamp = int(loss[2]), int(loss[3])
+                if sequence > 0xFFFFFFFF or timestamp > 0xFFFFFFFFFFFFFFFF:
+                    raise ParseError("Tracking loss metadata out of range")
+                return TrackingLost(HandSide(loss[1]), sequence, timestamp)
             return (parse_line(message),)
         except ParseError as exc:
             self._stats = self._stats_with(

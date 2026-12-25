@@ -65,11 +65,16 @@ By default, HTS emits UTF-8 CSV lines:
 
 The SDK validates packet labels, hand side, and exact value counts.
 
-### HTSB v2 development support
+### CSV and HTSB v2 development support
 
-`HTSClient` detects CSV, binary v1 and binary v2 on UDP and TCP. No receiver
-configuration change is required. For binary use the streamer's **Binary Telemetry**
-Inspector option. See the [wire specification](https://github.com/wengmister/hand-tracking-streamer/blob/main/CONNECTIONS.md).
+`HTSClient` detects CSV, CSV + loss, binary v1 and binary v2 on UDP and TCP.
+Choose the format from the streamer's hand options. Plain CSV remains the default
+for older receivers. **CSV + loss** adds sequence and capture time to hand samples
+and emits a separate line such as `Left lost:, 11, 72623859790382856` for a missing
+hand. The numbers are the sequence and monotonic timestamp in nanoseconds.
+Use `HTSClient.iter_events()` to receive these as `TrackingLost` events.
+The lower-level `parse_line()` only parses pose records.
+See the [wire specification](https://github.com/wengmister/hand-tracking-streamer/blob/main/CONNECTIONS.md).
 
 A complete hand emits one `HandFrame` with `tracked=True`, `source_frame_seq`,
 `source_ts_ns` and `high_confidence` (None for older formats). Head poses emit

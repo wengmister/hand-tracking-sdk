@@ -18,6 +18,7 @@ from hand_tracking_sdk import (
     ParseError,
     StreamLogEvent,
     StreamOutput,
+    TrackingLost,
     WristPacket,
 )
 
@@ -233,3 +234,25 @@ def test_callback_error_can_be_wrapped() -> None:
 def test_invalid_client_config_raises() -> None:
     with pytest.raises(ClientConfigurationError):
         HTSClientConfig(port=-1)
+
+
+def test_csv_loss_discards_pending_wrist() -> None:
+    lines = [
+        "Left wrist:, 0.1, 0.2, 0.3, 0, 0, 0, 1",
+        "Left lost:, 11, 72623859790382856",
+        "Left landmarks:, " + ", ".join(str(i / 100.0) for i in range(63)),
+    ]
+    client = _make_client(HTSClientConfig(output=StreamOutput.FRAMES), lines)
+    assert list(client.iter_events()) == [TrackingLost(HandSide.LEFT, 11, 72623859790382856)]
+
+
+def test_csv_loss_emitted_once_in_both_mode() -> None:
+    client = _make_client(HTSClientConfig(output=StreamOutput.BOTH), ["Right lost:, 0, 456"])
+    assert list(client.iter_events()) == [TrackingLost(HandSide.RIGHT, 0, 456)]
+
+
+@pytest.mark.parametrize("fields", ["4294967296, 1", "0, 18446744073709551616", "-1, 1", "1"])
+def test_invalid_csv_loss(fields: str) -> None:
+    config = HTSClientConfig(error_policy=ErrorPolicy.STRICT)
+    with pytest.raises(ParseError):
+        list(_make_client(config, [f"Left lost:, {fields}"]).iter_events())
